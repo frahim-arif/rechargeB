@@ -12,7 +12,7 @@
   "description": "",
   "dependencies": {
     "@phonepe-pg/pg-sdk-node": "^2.0.6",
-    "axios": "^1.18.1",
+    "axios": "^1.22.0",
     "bcrypt": "^6.0.0",
     "bcryptjs": "^3.0.3",
     "body-parser": "^1.20.3",

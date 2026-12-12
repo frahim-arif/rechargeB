@@ -3,6 +3,7 @@ const dns = require("dns");
 dns.setServers(["8.8.8.8", "1.1.1.1"]);
 
 const express = require("express");
+const axios = require("axios");
 const cors = require("cors");
 const mongoose = require("mongoose");
 require("dotenv").config();
@@ -17,6 +18,29 @@ server.use(cors());
 /* Root Route */
 server.get("/", (req, res) => {
   res.send("Recharge API Running 🚀");
+});
+
+/* CHECK RENDER OUTBOUND IP */
+server.get("/api/check-outbound-ip", async (req, res) => {
+  try {
+    const response = await axios.get(
+      "https://api.ipify.org?format=json",
+      { timeout: 10000 }
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Outbound IP fetched successfully",
+      outboundIP: response.data.ip,
+    });
+  } catch (error) {
+    console.error("Outbound IP Error:", error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to check outbound IP",
+    });
+  }
 });
 
 /* Middleware */
@@ -57,18 +81,19 @@ server.get("/api/profile", verifyToken, (req, res) => {
 });
 
 /* MongoDB Connect */
-mongoose.connect(process.env.MONGO_URI, {
-  serverSelectionTimeoutMS: 30000,
-})
-.then(() => {
-  console.log("✅ MongoDB Connected");
+mongoose
+  .connect(process.env.MONGO_URI, {
+    serverSelectionTimeoutMS: 30000,
+  })
+  .then(() => {
+    console.log("✅ MongoDB Connected");
 
-  const PORT = process.env.PORT || 5000;
+    const PORT = process.env.PORT || 5000;
 
-  server.listen(PORT, () => {
-    console.log(`🚀 Server Running On Port ${PORT}`);
+    server.listen(PORT, () => {
+      console.log(`🚀 Server Running On Port ${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error("❌ Database Error:", err.message);
   });
-})
-.catch((err) => {
-  console.error("❌ Database Error:", err.message);
-});
