@@ -3,7 +3,7 @@ const axios = require("axios");
 
 const BASE_URL =
   process.env.RECHARGEANYDAY_BASE_URL ||
-  "https://api.rechargeanyday.in/reseller";
+  "https://api.mpayrech.in/v2/recharge";
 
 const getToken = () => {
   const token = process.env.RECHARGEANYDAY_TOKEN;

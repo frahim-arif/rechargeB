@@ -5,21 +5,135 @@ const crypto = require("crypto");
 const User = require("../models/User");
 const WalletOrder = require("../models/WalletOrder");
 const WalletTransaction = require("../models/WalletTransaction");
-const phonepeService = require("../services/phonepe.service");
+const razorpayService = require("../services/razorpay.service");
 
 /* ======================================
-   CREATE PHONEPE WALLET PAYMENT
+   COMMON WALLET CREDIT FUNCTION
+   Used by frontend verification + webhook
+====================================== */
+
+async function creditWallet(order, payment) {
+  let session;
+
+  try {
+    if (
+      !order ||
+      !payment ||
+      payment.status !== "captured" ||
+      payment.order_id !== order.razorpayOrderId ||
+      Number(payment.amount) !== Math.round(order.amount * 100) ||
+      payment.currency !== "INR"
+    ) {
+      throw new Error("Invalid or uncaptured Razorpay payment");
+    }
+
+    session = await mongoose.startSession();
+
+    let result = {};
+
+    await session.withTransaction(async () => {
+      const currentOrder = await WalletOrder.findOne({
+        _id: order._id,
+        provider: "Razorpay",
+      }).session(session);
+
+      if (!currentOrder) {
+        throw new Error("Wallet order not found");
+      }
+
+      // Duplicate credit protection
+      if (currentOrder.status === "Success") {
+        const existingUser = await User.findById(
+          currentOrder.userId
+        ).session(session);
+
+        result = {
+          alreadyCredited: true,
+          wallet: Number(existingUser?.wallet || 0),
+        };
+
+        return;
+      }
+
+      if (currentOrder.status !== "Pending") {
+        throw new Error("Wallet order is not pending");
+      }
+
+      const user = await User.findById(
+        currentOrder.userId
+      ).session(session);
+
+      if (!user) {
+        throw new Error("User not found");
+      }
+
+      const balanceBefore = Number(user.wallet || 0);
+      const balanceAfter = balanceBefore + currentOrder.amount;
+
+      user.wallet = balanceAfter;
+
+      await user.save({ session });
+
+      currentOrder.status = "Success";
+      currentOrder.razorpayPaymentId = payment.id;
+
+      currentOrder.response = {
+        provider: "Razorpay",
+        orderId: payment.order_id,
+        paymentId: payment.id,
+        paymentStatus: payment.status,
+        amount: payment.amount,
+        currency: payment.currency,
+      };
+
+      await currentOrder.save({ session });
+
+      await WalletTransaction.create(
+        [
+          {
+            userId: user._id,
+            type: "Credit",
+            service: "Wallet",
+            amount: currentOrder.amount,
+            balanceBefore,
+            balanceAfter,
+            remark: "Wallet added via Razorpay",
+            referenceId: currentOrder._id,
+          },
+        ],
+        { session }
+      );
+
+      result = {
+        alreadyCredited: false,
+        wallet: balanceAfter,
+      };
+    });
+
+    return result;
+  } finally {
+    if (session) {
+      await session.endSession();
+    }
+  }
+}
+
+/* ======================================
+   CREATE RAZORPAY WALLET ORDER
 ====================================== */
 
 exports.createWalletPayment = async (req, res) => {
   try {
-    const amount = Number(req.body.amount);
+    const rawAmount = req.body.amount;
+    const amount = Number(rawAmount);
 
     if (
+      rawAmount === undefined ||
+      rawAmount === null ||
+      !/^\d+(\.\d{1,2})?$/.test(String(rawAmount)) ||
       !Number.isFinite(amount) ||
       amount < 1 ||
-      amount > 100000 ||
-      !/^\d+(\.\d{1,2})?$/.test(String(req.body.amount))
+      amount > 100000
     ) {
       return res.status(400).json({
         success: false,
@@ -41,100 +155,82 @@ exports.createWalletPayment = async (req, res) => {
       Date.now() +
       crypto.randomBytes(4).toString("hex").toUpperCase();
 
-    const frontendUrl =
-      process.env.FRONTEND_URL || "http://localhost:3000";
+    const amountInPaise = Math.round(amount * 100);
 
-    const redirectUrl = new URL(
-      "/wallet/payment-status",
-      frontendUrl
-    );
-
-    redirectUrl.searchParams.set(
-      "merchantOrderId",
-      merchantOrderId
-    );
-
-    // Create pending order before calling PhonePe.
-    const order = await WalletOrder.create({
-      userId: user._id,
-      amount,
-      merchantOrderId,
-      status: "Pending",
-      response: {
-        provider: "PhonePe",
-        environment: process.env.PHONEPE_ENV || "UAT",
+    const razorpayOrder = await razorpayService.createOrder({
+      amount: amountInPaise,
+      currency: "INR",
+      receipt: merchantOrderId,
+      notes: {
+        merchantOrderId,
+        userId: String(user._id),
       },
     });
 
-    try {
-      const paymentResponse = await phonepeService.createPayment({
-        merchantOrderId,
-        amount,
-        redirectUrl: redirectUrl.toString(),
-      });
+    await WalletOrder.create({
+      userId: user._id,
+      amount,
+      merchantOrderId,
+      razorpayOrderId: razorpayOrder.id,
+      provider: "Razorpay",
+      status: "Pending",
+      response: {
+        provider: "Razorpay",
+        orderId: razorpayOrder.id,
+        currency: razorpayOrder.currency,
+        amount: razorpayOrder.amount,
+      },
+    });
 
-      order.phonepeOrderId =
-        paymentResponse.orderId || "";
-
-      order.response = paymentResponse;
-      await order.save();
-
-      return res.status(200).json({
-        success: true,
-        message: "Payment initiated successfully",
-        merchantOrderId,
-        redirectUrl: paymentResponse.redirectUrl,
-        order,
-      });
-    } catch (paymentError) {
-      // Keep Pending because a network timeout may happen
-      // even after PhonePe has created the payment.
-      order.response = {
-        provider: "PhonePe",
-        message: "Payment initiation could not be confirmed",
-      };
-
-      await order.save();
-
-      console.error(
-        "PhonePe Initiation Error:",
-        paymentError.message
-      );
-
-      return res.status(502).json({
-        success: false,
-        message: "Unable to confirm payment initiation",
-        merchantOrderId,
-      });
-    }
+    return res.status(200).json({
+      success: true,
+      message: "Razorpay order created successfully",
+      merchantOrderId,
+      razorpayOrderId: razorpayOrder.id,
+      amount: razorpayOrder.amount,
+      currency: razorpayOrder.currency,
+      keyId: process.env.RAZORPAY_KEY_ID,
+    });
   } catch (error) {
-    console.error("Create Wallet Payment Error:", error);
+    console.error("Razorpay Order Creation Error:", error);
 
     return res.status(500).json({
       success: false,
-      message: "Unable to create wallet payment",
+      message: "Unable to create Razorpay payment order",
     });
   }
 };
 
 /* ======================================
-   VERIFY PAYMENT AND CREDIT WALLET
+   VERIFY RAZORPAY PAYMENT
 ====================================== */
 
 exports.verifyWalletPayment = async (req, res) => {
   try {
     const { merchantOrderId } = req.params;
 
-    if (!merchantOrderId) {
+    const {
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+    } = req.body;
+
+    if (
+      !merchantOrderId ||
+      !razorpay_order_id ||
+      !razorpay_payment_id ||
+      !razorpay_signature
+    ) {
       return res.status(400).json({
         success: false,
-        message: "Merchant Order ID required",
+        message: "Payment verification details are required",
       });
     }
 
     const order = await WalletOrder.findOne({
       merchantOrderId,
       userId: req.user.id,
+      provider: "Razorpay",
     });
 
     if (!order) {
@@ -145,13 +241,13 @@ exports.verifyWalletPayment = async (req, res) => {
     }
 
     if (order.status === "Success") {
+      const user = await User.findById(req.user.id).select("wallet");
+
       return res.status(200).json({
         success: true,
         message: "Payment already credited",
         status: "Success",
-        wallet: Number(
-          (await User.findById(req.user.id).select("wallet"))?.wallet || 0
-        ),
+        wallet: Number(user?.wallet || 0),
       });
     }
 
@@ -163,144 +259,145 @@ exports.verifyWalletPayment = async (req, res) => {
       });
     }
 
-    // Always verify payment directly with PhonePe.
-    const paymentStatus =
-      await phonepeService.getOrderStatus(merchantOrderId);
-
-    const state = String(
-      paymentStatus.state || ""
-    ).toUpperCase();
-
-    if (state === "FAILED") {
-      order.status = "Failed";
-      order.response = paymentStatus;
-      await order.save();
-
-      return res.status(200).json({
-        success: false,
-        message: "Payment failed",
-        status: "Failed",
-      });
-    }
-
-    if (state !== "COMPLETED") {
-      order.response = paymentStatus;
-      await order.save();
-
-      return res.status(200).json({
-        success: true,
-        message: "Payment is still pending",
-        status: "Pending",
-      });
-    }
-
-    // Verify exact amount in paise.
-    const expectedAmount = Math.round(order.amount * 100);
-
-    if (Number(paymentStatus.amount) !== expectedAmount) {
-      console.error("PhonePe amount mismatch:", merchantOrderId);
-
+    if (order.razorpayOrderId !== razorpay_order_id) {
       return res.status(400).json({
         success: false,
-        message: "Payment amount verification failed",
+        message: "Invalid Razorpay Order ID",
       });
     }
 
-    const session = await mongoose.startSession();
-
-    try {
-      let result = {};
-
-      await session.withTransaction(async () => {
-        const currentOrder = await WalletOrder.findOne({
-          merchantOrderId,
-          userId: req.user.id,
-        }).session(session);
-
-        if (!currentOrder) {
-          throw new Error("Payment order not found");
-        }
-
-        // Prevent duplicate wallet credit.
-        if (currentOrder.status === "Success") {
-          const existingUser = await User.findById(
-            req.user.id
-          ).session(session);
-
-          result = {
-            alreadyCredited: true,
-            wallet: Number(existingUser?.wallet || 0),
-          };
-
-          return;
-        }
-
-        if (currentOrder.status !== "Pending") {
-          throw new Error("Payment order is not pending");
-        }
-
-        const user = await User.findById(
-          req.user.id
-        ).session(session);
-
-        if (!user) {
-          throw new Error("User not found");
-        }
-
-        const balanceBefore = Number(user.wallet || 0);
-        const balanceAfter = balanceBefore + currentOrder.amount;
-
-        user.wallet = balanceAfter;
-
-        await user.save({ session });
-
-        currentOrder.status = "Success";
-        currentOrder.phonepeOrderId =
-          paymentStatus.orderId || currentOrder.phonepeOrderId;
-
-        currentOrder.response = paymentStatus;
-
-        await currentOrder.save({ session });
-
-        await WalletTransaction.create(
-          [
-            {
-              userId: user._id,
-              type: "Credit",
-              service: "Wallet",
-              amount: currentOrder.amount,
-              balanceBefore,
-              balanceAfter,
-              remark: "Wallet added via PhonePe",
-              referenceId: currentOrder._id,
-            },
-          ],
-          { session }
-        );
-
-        result = {
-          alreadyCredited: false,
-          wallet: balanceAfter,
-        };
+    const signatureValid =
+      razorpayService.verifyPaymentSignature({
+        orderId: razorpay_order_id,
+        paymentId: razorpay_payment_id,
+        signature: razorpay_signature,
       });
 
+    if (!signatureValid) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment signature verification failed",
+      });
+    }
+
+    const payment = await razorpayService.fetchPayment(
+      razorpay_payment_id
+    );
+
+    if (
+      payment.order_id !== order.razorpayOrderId ||
+      Number(payment.amount) !== Math.round(order.amount * 100) ||
+      payment.currency !== "INR"
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment details verification failed",
+      });
+    }
+
+    if (payment.status !== "captured") {
       return res.status(200).json({
-        success: true,
-        message: result.alreadyCredited
-          ? "Payment already credited"
-          : "Wallet credited successfully",
-        status: "Success",
-        wallet: result.wallet,
+        success: payment.status !== "failed",
+        message:
+          payment.status === "failed"
+            ? "Payment failed"
+            : "Payment is awaiting confirmation",
+        status:
+          payment.status === "failed" ? "Failed" : "Pending",
       });
-    } finally {
-      await session.endSession();
     }
+
+    const result = await creditWallet(order, payment);
+
+    return res.status(200).json({
+      success: true,
+      message: result.alreadyCredited
+        ? "Payment already credited"
+        : "Wallet credited successfully",
+      status: "Success",
+      wallet: result.wallet,
+    });
   } catch (error) {
-    console.error("PhonePe Verification Error:", error);
+    console.error("Razorpay Verification Error:", error);
 
     return res.status(500).json({
       success: false,
-      message: "Unable to verify payment",
+      message: "Unable to verify Razorpay payment",
+    });
+  }
+};
+
+/* ======================================
+   RAZORPAY WEBHOOK
+====================================== */
+
+exports.razorpayWebhook = async (req, res) => {
+  try {
+    const signature = req.headers["x-razorpay-signature"];
+
+    const signatureValid =
+      razorpayService.verifyWebhookSignature(
+        req.rawBody,
+        signature
+      );
+
+    if (!signatureValid) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid webhook signature",
+      });
+    }
+
+    const event = req.body.event;
+
+    // We credit wallet only on captured payment
+    if (event !== "payment.captured") {
+      return res.status(200).json({
+        success: true,
+        message: "Webhook event acknowledged",
+      });
+    }
+
+    const payment =
+      req.body.payload?.payment?.entity;
+
+    if (!payment?.order_id || !payment?.id) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment information missing",
+      });
+    }
+
+    const order = await WalletOrder.findOne({
+      razorpayOrderId: payment.order_id,
+      provider: "Razorpay",
+    });
+
+    // Acknowledge unrelated orders to avoid endless retries
+    if (!order) {
+      console.error(
+        "Razorpay webhook order not found:",
+        payment.order_id
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: "Order not found; webhook acknowledged",
+      });
+    }
+
+    await creditWallet(order, payment);
+
+    return res.status(200).json({
+      success: true,
+      message: "Webhook processed successfully",
+    });
+  } catch (error) {
+    console.error("Razorpay Webhook Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Webhook processing failed",
     });
   }
 };

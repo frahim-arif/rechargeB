@@ -10,10 +10,25 @@ require("dotenv").config();
 
 const server = express();
 
-/* Middleware */
-server.use(express.json());
-server.use(express.urlencoded({ extended: true }));
+/* CORS */
 server.use(cors());
+
+/*
+  JSON Middleware
+  Razorpay webhook signature verification ke liye
+  original raw request body bhi preserve hogi.
+*/
+server.use(
+  express.json({
+    verify: (req, res, buf) => {
+      if (req.originalUrl === "/api/payment/razorpay/webhook") {
+        req.rawBody = Buffer.from(buf);
+      }
+    },
+  })
+);
+
+server.use(express.urlencoded({ extended: true }));
 
 /* Root Route */
 server.get("/", (req, res) => {
@@ -43,10 +58,10 @@ server.get("/api/check-outbound-ip", async (req, res) => {
   }
 });
 
-/* Middleware */
+/* AUTH MIDDLEWARE */
 const { verifyToken } = require("./app/middleware/auth.middleware");
 
-/* Routes */
+/* ROUTES */
 const rechargeRoutes = require("./app/routes/recharge.routes");
 const adminRoutes = require("./app/routes/admin.routes");
 const dmtRoutes = require("./app/routes/dmt.routes");
@@ -59,7 +74,7 @@ const userRoutes = require("./app/routes/user.routes");
 const paymentRoutes = require("./app/routes/payment.routes");
 const commissionRoutes = require("./app/routes/commission.routes");
 
-/* Register Routes */
+/* REGISTER ROUTES */
 server.use("/api/transactions", transactionRoutes);
 server.use("/api/auth", authRoutes);
 server.use("/api/recharge", rechargeRoutes);
@@ -72,7 +87,7 @@ server.use("/api/user", userRoutes);
 server.use("/api/payment", paymentRoutes);
 server.use("/api/commission", commissionRoutes);
 
-/* Protected Profile Route */
+/* PROTECTED PROFILE ROUTE */
 server.get("/api/profile", verifyToken, (req, res) => {
   res.json({
     success: true,
@@ -80,7 +95,17 @@ server.get("/api/profile", verifyToken, (req, res) => {
   });
 });
 
-/* MongoDB Connect */
+/* GLOBAL ERROR HANDLER */
+server.use((err, req, res, next) => {
+  console.error("Server Error:", err.message);
+
+  res.status(err.status || 500).json({
+    success: false,
+    message: "Internal server error",
+  });
+});
+
+/* MONGODB CONNECT */
 mongoose
   .connect(process.env.MONGO_URI, {
     serverSelectionTimeoutMS: 30000,
