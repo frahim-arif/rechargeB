@@ -1,3 +1,4 @@
+
 const mongoose = require("mongoose");
 
 const WalletTransactionSchema = new mongoose.Schema(
@@ -16,13 +17,13 @@ const WalletTransactionSchema = new mongoose.Schema(
 
     service: {
       type: String,
-     enum: [
-    "Wallet",
-    "Recharge",
-    "BBPS",
-    "DMT",
-    "Commission",
-  ],
+      enum: [
+        "Wallet",
+        "Recharge",
+        "BBPS",
+        "DMT",
+        "Commission",
+      ],
       required: true,
     },
 
@@ -52,6 +53,24 @@ const WalletTransactionSchema = new mongoose.Schema(
     },
   },
   { timestamps: true }
+);
+
+// Prevent duplicate Razorpay wallet credit
+WalletTransactionSchema.index(
+  {
+    referenceId: 1,
+    type: 1,
+    service: 1,
+  },
+  {
+    unique: true,
+    partialFilterExpression: {
+      referenceId: { $type: "objectId" },
+      type: "Credit",
+      service: "Wallet",
+    },
+    name: "unique_wallet_credit_reference",
+  }
 );
 
 module.exports =
